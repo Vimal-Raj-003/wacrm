@@ -5,11 +5,8 @@ import {
   useRef,
   useCallback,
   useEffect,
-  useMemo,
   KeyboardEvent,
 } from "react";
-import Link from "next/link";
-import { createClient } from "@/lib/supabase/client";
 import {
   Send,
   LayoutTemplate,
@@ -63,16 +60,9 @@ import {
 } from "@/components/interactive/interactive-builder";
 import { validateInteractivePayload } from "@/lib/whatsapp/interactive";
 import type {
-  Contact,
   InteractiveMessagePayload,
-  MessageTemplate,
   QuickReply,
 } from "@/types";
-import type { TemplateSendValues } from "./template-picker";
-import {
-  extractTemplateVariables,
-  extractVariableIndices,
-} from "@/lib/whatsapp/template-validators";
 import { QuickReplyPicker } from "./quick-reply-picker";
 import {
   analyzeOutgoingMessage,
@@ -80,7 +70,6 @@ import {
   optimizeMessageSpacing,
   splitForNoReadMore,
 } from "@/lib/whatsapp/message-formatting";
-import { basenameFromUrl } from "@/lib/media/filename";
 
 /** Media content types an agent can send from the composer. */
 export type ComposerMediaKind = "image" | "video" | "document" | "audio";
@@ -183,7 +172,6 @@ interface MediaDraft {
 
 interface MessageComposerProps {
   conversationId: string;
-  contact?: Contact | null;
   sessionExpired: boolean;
   onSend: (
     text: string,
@@ -192,45 +180,12 @@ interface MessageComposerProps {
   ) => void;
   onSendMedia: (payload: SendMediaPayload) => void;
   onSendInteractive: (payload: InteractiveMessagePayload, replyToId?: string) => void;
-  onSendTemplate?: (template: MessageTemplate, values: TemplateSendValues) => void;
   onOpenTemplates: () => void;
   replyTo?: ReplyDraft | null;
   onClearReply?: () => void;
 }
 
-const QUICK_START_TEMPLATE_KEY = "wacrm:quick-start-template";
 const NO_READ_MORE_KEY = "wacrm:no-read-more-mode";
-
-/**
- * Approved templates eligible for WhatsApp-style direct typing when a
- * chat is brand new or outside the 24-hour customer service window:
- * 1 or 2 body variables, no required text-header variable or dynamic URL
- * button variable.
- */
-function isQuickStartEligible(tpl: MessageTemplate): boolean {
-  const bodyVars = extractTemplateVariables(tpl.body_text);
-  if (bodyVars.length < 1 || bodyVars.length > 2) return false;
-  if (
-    tpl.header_type === "text" &&
-    tpl.header_content &&
-    extractTemplateVariables(tpl.header_content).length > 0
-  ) {
-    return false;
-  }
-  if (
-    tpl.header_type &&
-    tpl.header_type !== "text" &&
-    tpl.header_type !== "document" &&
-    !tpl.header_media_url
-  ) {
-    return false;
-  }
-  const hasDynamicUrl = (tpl.buttons ?? []).some(
-    (b) => b.type === "URL" && extractVariableIndices(b.url).length > 0,
-  );
-  if (hasDynamicUrl) return false;
-  return true;
-}
 
 function formatDuration(seconds: number): string {
   const m = Math.floor(seconds / 60);
@@ -245,12 +200,10 @@ const OPUS_ENCODER_PATH = "/opus/encoderWorker.min.js";
 
 export function MessageComposer({
   conversationId,
-  contact,
   sessionExpired,
   onSend,
   onSendMedia,
   onSendInteractive,
-  onSendTemplate,
   onOpenTemplates,
   replyTo,
   onClearReply,
@@ -352,67 +305,11 @@ export function MessageComposer({
   const canSend = useCan("send-messages");
   const readOnly = !canSend;
 
-  // Approved dynamic templates that let an agent type & send directly
-  // in a brand-new chat (or outside the 24-hour window) without leaving
-  // the composer — 100% compliant with Meta's Cloud API template rule.
-  const [quickTemplates, setQuickTemplates] = useState<MessageTemplate[]>([]);
-  const [selectedQuickTemplateId, setSelectedQuickTemplateId] = useState<string>("");
-
-  useEffect(() => {
-    if (!sessionExpired || readOnly || !onSendTemplate) return;
-    let cancelled = false;
-    (async () => {
-      const supabase = createClient();
-      const { data } = await supabase
-        .from("message_templates")
-        .select("*")
-        .eq("status", "APPROVED")
-        .order("created_at", { ascending: false });
-      if (cancelled) return;
-      const eligible = ((data as MessageTemplate[]) ?? []).filter(
-        isQuickStartEligible,
-      );
-      setQuickTemplates(eligible);
-      if (eligible.length > 0) {
-        let saved = "";
-        try {
-          saved = localStorage.getItem(QUICK_START_TEMPLATE_KEY) ?? "";
-        } catch {
-          // ignore storage errors
-        }
-        const match =
-          eligible.find((tpl) => tpl.id === saved) ??
-          eligible.find((tpl) => !tpl.header_type || tpl.header_type === "text") ??
-          eligible[0];
-        setSelectedQuickTemplateId(match.id);
-      } else {
-        setSelectedQuickTemplateId("");
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [sessionExpired, readOnly, onSendTemplate]);
-
-  const activeQuickTemplate = useMemo(
-    () =>
-      sessionExpired && onSendTemplate
-        ? (quickTemplates.find((tpl) => tpl.id === selectedQuickTemplateId) ??
-          null)
-        : null,
-    [sessionExpired, onSendTemplate, quickTemplates, selectedQuickTemplateId],
-  );
-
-  const canQuickStartViaTemplate = Boolean(activeQuickTemplate && !readOnly);
-  const canAttachPdfForQuickTemplate = Boolean(
-    canQuickStartViaTemplate && activeQuickTemplate?.header_type === "document",
-  );
-
-  // Media (like free-form text) is only allowed inside the 24h window,
-  // except PDF upload when a Document-Header Quick-Start template is active.
+  // Free-form text and media are only permitted by Meta inside the active
+  // 24h customer service window. Outside it / in brand-new chats, templates
+  // must be chosen explicitly via the Templates picker.
   const inputsDisabled = readOnly || sessionExpired;
-  const textInputDisabled =
-    readOnly || (sessionExpired && !canQuickStartViaTemplate);
+  const textInputDisabled = inputsDisabled;
 
   const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {
@@ -444,33 +341,11 @@ export function MessageComposer({
 
   const handleSend = useCallback(async () => {
     const trimmed = text.trim();
-    if (!trimmed || sending || readOnly) return;
-    if (sessionExpired && !activeQuickTemplate) return;
+    if (!trimmed || sending || textInputDisabled) return;
 
     setSending(true);
     try {
-      if (sessionExpired && activeQuickTemplate && onSendTemplate) {
-        const bodyVars = extractTemplateVariables(activeQuickTemplate.body_text);
-        // 1 variable -> typed text; 2 variables -> [contact name, typed text].
-        const bodyValues =
-          bodyVars.length === 1
-            ? [trimmed]
-            : [contact?.name?.trim() || "Customer", trimmed];
-        onSendTemplate(activeQuickTemplate, {
-          body: bodyValues,
-          ...(activeQuickTemplate.header_type === "document" &&
-          activeQuickTemplate.header_media_url
-            ? {
-                headerMediaUrl: activeQuickTemplate.header_media_url,
-                headerDocumentFilename:
-                  basenameFromUrl(activeQuickTemplate.header_media_url) ||
-                  "Document.pdf",
-              }
-            : {}),
-        });
-      } else {
-        onSend(trimmed, replyTo?.id, { previewUrl, noReadMore: noReadMoreMode });
-      }
+      onSend(trimmed, replyTo?.id, { previewUrl, noReadMore: noReadMoreMode });
       setText("");
       setPreviewOpen(false);
       if (textareaRef.current) {
@@ -482,31 +357,15 @@ export function MessageComposer({
   }, [
     text,
     sending,
-    readOnly,
-    sessionExpired,
-    activeQuickTemplate,
-    onSendTemplate,
-    contact?.name,
+    textInputDisabled,
     onSend,
     replyTo?.id,
     previewUrl,
     noReadMoreMode,
   ]);
 
-  const activeMessageContext =
-    sessionExpired && activeQuickTemplate
-      ? activeQuickTemplate.category === "Marketing"
-        ? "marketing_template"
-        : "utility_template"
-      : "text";
-
   const formattingAnalysis = analyzeOutgoingMessage(text, {
-    context: activeMessageContext,
-    hasMediaHeader: Boolean(
-      sessionExpired &&
-        activeQuickTemplate?.header_type &&
-        activeQuickTemplate.header_type !== "text",
-    ),
+    context: "text",
     previewUrl,
   });
 
@@ -827,28 +686,6 @@ export function MessageComposer({
 
   const sendDraft = useCallback(() => {
     if (!draft || busy) return;
-    if (
-      sessionExpired &&
-      draft.kind === "document" &&
-      activeQuickTemplate?.header_type === "document" &&
-      onSendTemplate
-    ) {
-      const bodyVars = extractTemplateVariables(activeQuickTemplate.body_text);
-      const captionText =
-        draft.caption.trim() || `Please find ${draft.filename} attached.`;
-      const bodyValues =
-        bodyVars.length === 1
-          ? [captionText]
-          : [contact?.name?.trim() || "Customer", captionText];
-      onSendTemplate(activeQuickTemplate, {
-        body: bodyValues,
-        headerMediaUrl: draft.mediaUrl,
-        headerDocumentFilename: draft.filename,
-      });
-      setDraft(null);
-      onClearReply?.();
-      return;
-    }
     const trimmedCaption =
       draft.kind === "audio" ? undefined : draft.caption.trim() || undefined;
     const separateLongCaption = Boolean(
@@ -873,10 +710,6 @@ export function MessageComposer({
   }, [
     draft,
     busy,
-    sessionExpired,
-    activeQuickTemplate,
-    onSendTemplate,
-    contact?.name,
     onSendMedia,
     noReadMoreMode,
     replyTo?.id,
@@ -908,63 +741,20 @@ export function MessageComposer({
       )}
       {sessionExpired && (
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2">
-          {activeQuickTemplate ? (
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 text-xs text-amber-300">
-              <span>
-                24h window closed — type below to send via approved template:
-              </span>
-              <select
-                value={selectedQuickTemplateId}
-                onChange={(e) => {
-                  const id = e.target.value;
-                  setSelectedQuickTemplateId(id);
-                  try {
-                    localStorage.setItem(QUICK_START_TEMPLATE_KEY, id);
-                  } catch {
-                    // ignore
-                  }
-                }}
-                aria-label="Quick-start template"
-                className="h-7 max-w-[200px] rounded border border-amber-500/40 bg-background/80 px-2 text-xs text-foreground outline-none"
-              >
-                {quickTemplates.map((tpl) => (
-                  <option key={tpl.id} value={tpl.id}>
-                    {tpl.name}
-                    {tpl.header_type === "document" ? " (PDF)" : ""}
-                  </option>
-                ))}
-              </select>
-            </div>
-          ) : (
-            <p className="min-w-0 flex-1 text-xs text-amber-300">
-              WhatsApp requires an approved template for new chats / outside 24h.
-              Create a 1-click Quick-Start Template (e.g.{" "}
-              <code className="rounded bg-amber-500/20 px-1">
-                {"Hi {{1}}, {{2}}"}
-              </code>
-              ) to type &amp; send directly here, or pick any approved template.
-            </p>
-          )}
-          <div className="flex shrink-0 items-center gap-1.5">
-            {!activeQuickTemplate && (
-              <Link
-                href="/settings?tab=templates&preset=quick_chat"
-                className="inline-flex h-7 items-center gap-1 rounded-md border border-amber-500/40 bg-background/60 px-2.5 text-xs font-medium text-amber-300 hover:bg-background"
-              >
-                <Plus className="h-3 w-3" />
-                Create Quick-Start Template
-              </Link>
-            )}
-            <Button
-              variant="default"
-              size="sm"
-              className="h-7 bg-primary text-xs text-primary-foreground hover:bg-primary/90"
-              onClick={onOpenTemplates}
-            >
-              <LayoutTemplate className="mr-1 h-3 w-3" />
-              {activeQuickTemplate ? "All Templates" : t("templates")}
-            </Button>
-          </div>
+          <p className="min-w-0 flex-1 text-xs text-amber-300">
+            New chat / 24-hour window closed — click Templates to pick and send an
+            approved template manually. Normal messaging unlocks once the customer
+            replies.
+          </p>
+          <Button
+            variant="default"
+            size="sm"
+            className="h-7 shrink-0 bg-primary text-xs text-primary-foreground hover:bg-primary/90"
+            onClick={onOpenTemplates}
+          >
+            <LayoutTemplate className="mr-1 h-3 w-3" />
+            {t("templates")}
+          </Button>
         </div>
       )}
 
@@ -1066,11 +856,11 @@ export function MessageComposer({
           {/* Attach menu — photo / video / document / voice. */}
           <DropdownMenu>
             <DropdownMenuTrigger
-              disabled={(inputsDisabled && !canAttachPdfForQuickTemplate) || busy}
+              disabled={inputsDisabled || busy}
               title={
                 readOnly
                   ? t("readOnlyTitle")
-                  : inputsDisabled && !canAttachPdfForQuickTemplate
+                  : inputsDisabled
                     ? undefined
                     : t("attachMedia")
               }
@@ -1083,34 +873,26 @@ export function MessageComposer({
               )}
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start" className="border-border bg-popover">
-              {!sessionExpired && (
-                <>
-                  <DropdownMenuItem onClick={() => imageInputRef.current?.click()}>
-                    <ImageIcon className="mr-2 h-4 w-4" />
-                    {t("photo")}
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => videoInputRef.current?.click()}>
-                    <Video className="mr-2 h-4 w-4" />
-                    {t("video")}
-                  </DropdownMenuItem>
-                </>
-              )}
+              <DropdownMenuItem onClick={() => imageInputRef.current?.click()}>
+                <ImageIcon className="mr-2 h-4 w-4" />
+                {t("photo")}
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => videoInputRef.current?.click()}>
+                <Video className="mr-2 h-4 w-4" />
+                {t("video")}
+              </DropdownMenuItem>
               <DropdownMenuItem onClick={() => documentInputRef.current?.click()}>
                 <FileText className="mr-2 h-4 w-4" />
                 {t("document")}
               </DropdownMenuItem>
-              {!sessionExpired && (
-                <>
-                  <DropdownMenuItem onClick={() => audioInputRef.current?.click()}>
-                    <FileAudio className="mr-2 h-4 w-4" />
-                    Audio File (.mp3 / .ogg / .m4a)
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => void startRecording()}>
-                    <Mic className="mr-2 h-4 w-4" />
-                    {t("voiceNote")}
-                  </DropdownMenuItem>
-                </>
-              )}
+              <DropdownMenuItem onClick={() => audioInputRef.current?.click()}>
+                <FileAudio className="mr-2 h-4 w-4" />
+                Audio File (.mp3 / .ogg / .m4a)
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => void startRecording()}>
+                <Mic className="mr-2 h-4 w-4" />
+                {t("voiceNote")}
+              </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
 
@@ -1159,7 +941,7 @@ export function MessageComposer({
             size="sm"
             canAct={!readOnly}
             gateReason={tGate("reasons.sendMessages")}
-            disabled={drafting}
+            disabled={drafting || inputsDisabled}
             title={readOnly ? undefined : t("draftWithAI")}
             className="h-9 w-9 shrink-0 p-0 text-muted-foreground hover:text-primary"
             onClick={handleDraft}
@@ -1181,9 +963,7 @@ export function MessageComposer({
               readOnly
                 ? t("readOnlyPlaceholder")
                 : sessionExpired
-                  ? activeQuickTemplate
-                    ? `Type your message (sent via approved template "${activeQuickTemplate.name}")...`
-                    : t("sessionExpiredPlaceholder")
+                  ? t("sessionExpiredPlaceholder")
                   : t("typeMessagePlaceholder")
             }
             disabled={textInputDisabled}
