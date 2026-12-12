@@ -39,7 +39,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { MessageBubble } from "./message-bubble";
 import { MessageActions } from "./message-actions";
 import { MediaLightbox } from "./media-lightbox";
@@ -958,7 +957,10 @@ export function MessageThread({
             return;
           }
           retryPayloadsRef.current.delete(msg.id);
-          onUpdateMessage(msg.id, { status: "sent", error_title: null });
+          onUpdateMessage(msg.id, {
+            ...confirmedSendUpdate(data),
+            error_title: null,
+          });
           toast.success("Message resent successfully");
           return;
         }
@@ -1052,7 +1054,7 @@ export function MessageThread({
         preview: buildReplyPreview(msg, tQuote),
       });
     },
-    [authorLabelFor],
+    [authorLabelFor, tQuote],
   );
 
   // Single reaction-set primitive. emoji === "" removes; otherwise adds/swaps.

@@ -305,11 +305,12 @@ export function MessageComposer({
   const canSend = useCan("send-messages");
   const readOnly = !canSend;
 
-  // Free-form text and media are only permitted by Meta inside the active
-  // 24h customer service window. Outside it / in brand-new chats, templates
-  // must be chosen explicitly via the Templates picker.
-  const inputsDisabled = readOnly || sessionExpired;
-  const textInputDisabled = inputsDisabled;
+  // Only viewers (read-only role) are blocked from typing or attaching.
+  // For new / outside-24h chats we show a non-blocking notice + Templates button
+  // so agents can still attempt a normal message (e.g. if an active 24h window
+  // exists on Meta's side) without any template auto-wrapping.
+  const inputsDisabled = readOnly;
+  const textInputDisabled = readOnly;
 
   const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {
@@ -614,12 +615,6 @@ export function MessageComposer({
 
   const startRecording = useCallback(async () => {
     if (readOnly || busy || recording) return;
-    if (sessionExpired) {
-      toast.error(
-        "Voice notes and audio files require an active 24-hour chat. Send an approved template first — once the customer replies, you can record and send audio.",
-      );
-      return;
-    }
     if (!navigator.mediaDevices?.getUserMedia || typeof AudioContext === "undefined") {
       toast.error(t("recordingUnsupported"));
       return;
@@ -651,7 +646,7 @@ export function MessageComposer({
       recorderRef.current = null;
       toast.error(t("microphoneDenied"));
     }
-  }, [readOnly, sessionExpired, busy, recording, finalizeRecording, t]);
+  }, [readOnly, busy, recording, finalizeRecording, t]);
 
   const stopRecording = useCallback(() => {
     autoSendRecordingRef.current = false;
@@ -742,9 +737,10 @@ export function MessageComposer({
       {sessionExpired && (
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2">
           <p className="min-w-0 flex-1 text-xs text-amber-300">
-            New chat / 24-hour window closed — click Templates to pick and send an
-            approved template manually. Normal messaging unlocks once the customer
-            replies.
+            No customer reply in the last 24h — you can type a normal message
+            below, or click Templates to start with an approved template (Meta
+            blocks free-form messages with #131047 if the customer has not
+            messaged you within 24h).
           </p>
           <Button
             variant="default"
@@ -962,9 +958,7 @@ export function MessageComposer({
             placeholder={
               readOnly
                 ? t("readOnlyPlaceholder")
-                : sessionExpired
-                  ? t("sessionExpiredPlaceholder")
-                  : t("typeMessagePlaceholder")
+                : t("typeMessagePlaceholder")
             }
             disabled={textInputDisabled}
             rows={1}
@@ -1000,18 +994,9 @@ export function MessageComposer({
             gateReason={tGate("reasons.sendMessages")}
             disabled={busy || recording}
             onClick={() => void startRecording()}
-            title={
-              sessionExpired
-                ? "Record voice note (requires active 24h chat)"
-                : "Record & send voice note"
-            }
+            title="Record & send voice note"
             aria-label="Record voice note"
-            className={cn(
-              "order-1 h-9 w-9 shrink-0 p-0 sm:order-3",
-              sessionExpired
-                ? "text-muted-foreground/50 hover:text-muted-foreground"
-                : "text-muted-foreground hover:bg-primary/10 hover:text-primary",
-            )}
+            className="order-1 h-9 w-9 shrink-0 p-0 text-muted-foreground hover:bg-primary/10 hover:text-primary sm:order-3"
           >
             <Mic className="h-4 w-4" />
           </GatedButton>
@@ -1034,31 +1019,29 @@ export function MessageComposer({
       {!draft && !recording && (
         <div className="mt-1 flex flex-wrap items-center justify-between gap-2 pl-1 text-[10px] text-muted-foreground sm:pl-[5.5rem]">
           <div className="flex flex-wrap items-center gap-2">
-            {!sessionExpired && (
-              <button
-                type="button"
-                onClick={toggleNoReadMore}
-                title={
-                  noReadMoreMode
-                    ? 'No "Read more" mode is ON — long messages and long PDF captions automatically send in crisp <=4-line bubbles so 100% of text is visible without "Read more". Click to turn OFF.'
-                    : 'No "Read more" mode is OFF — messages send as one single bubble (WhatsApp may fold >4 lines behind "Read more"). Click to turn ON.'
-                }
-                className={cn(
-                  "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors",
-                  noReadMoreMode
-                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-400"
-                    : "border-border bg-muted/60 text-muted-foreground hover:text-foreground",
-                )}
-              >
-                <CheckCircle2 className="h-2.5 w-2.5" />
-                No &ldquo;Read more&rdquo;: {noReadMoreMode ? "ON" : "OFF"}
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={toggleNoReadMore}
+              title={
+                noReadMoreMode
+                  ? 'No "Read more" mode is ON — long messages and long PDF captions automatically send in crisp <=4-line bubbles so 100% of text is visible without "Read more". Click to turn OFF.'
+                  : 'No "Read more" mode is OFF — messages send as one single bubble (WhatsApp may fold >4 lines behind "Read more"). Click to turn ON.'
+              }
+              className={cn(
+                "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                noReadMoreMode
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-400"
+                  : "border-border bg-muted/60 text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <CheckCircle2 className="h-2.5 w-2.5" />
+              No &ldquo;Read more&rdquo;: {noReadMoreMode ? "ON" : "OFF"}
+            </button>
             <span>{t("draftHint")}</span>
           </div>
           {text.trim().length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
-              {!sessionExpired && formattingAnalysis.urls.length > 0 && (
+              {formattingAnalysis.urls.length > 0 && (
                 <button
                   type="button"
                   onClick={() => setPreviewUrl((prev) => !prev)}
@@ -1090,7 +1073,7 @@ export function MessageComposer({
                     : "Fix spacing"}
                 </button>
               )}
-              {!sessionExpired && noReadMoreMode ? (
+              {noReadMoreMode ? (
                 <span className="inline-flex items-center gap-1 text-emerald-400">
                   <CheckCircle2 className="h-3 w-3" />
                   {formattingAnalysis.charCount} chars ·{" "}
@@ -1177,7 +1160,7 @@ export function MessageComposer({
           </DialogHeader>
           <div className="space-y-3">
             <div className="max-h-[45vh] space-y-2 overflow-y-auto rounded-xl bg-background bg-[url('/inbox-doodle.svg')] p-4">
-              {!sessionExpired && noReadMoreMode ? (
+              {noReadMoreMode ? (
                 splitForNoReadMore(text).map((bubble, idx, all) => (
                   <div
                     key={idx}
@@ -1212,7 +1195,7 @@ export function MessageComposer({
                 {formattingAnalysis.estimatedMobileLines} mobile line
                 {formattingAnalysis.estimatedMobileLines === 1 ? "" : "s"}
               </span>
-              {!sessionExpired && noReadMoreMode ? (
+              {noReadMoreMode ? (
                 <span className="inline-flex items-center gap-1 text-emerald-400">
                   <CheckCircle2 className="h-3.5 w-3.5" />
                   Zero &ldquo;Read more&rdquo; ({splitForNoReadMore(text).length} bubble
@@ -1231,7 +1214,7 @@ export function MessageComposer({
               )}
             </div>
 
-            {(!noReadMoreMode || sessionExpired) && formattingAnalysis.tips.length > 0 && (
+            {!noReadMoreMode && formattingAnalysis.tips.length > 0 && (
               <div className="space-y-1 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-300">
                 {formattingAnalysis.tips.map((tip, idx) => (
                   <p key={idx}>• {tip}</p>
@@ -1240,7 +1223,7 @@ export function MessageComposer({
             )}
 
             <p className="text-[11px] text-muted-foreground">
-              {!sessionExpired && noReadMoreMode
+              {noReadMoreMode
                 ? 'No "Read more" mode sends each part in <=4 mobile lines with link previews disabled so your customer sees every word immediately.'
                 : 'WhatsApp controls native "Read more" folding on messages over ~4–5 lines. Enable No "Read more" mode to show 100% of text without folding.'}
             </p>
